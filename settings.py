@@ -34,7 +34,7 @@ class Config:
     DEVELOPER_ID = 317548089  # Id программиста проекта
     DEVELOPMENT_MODE = strtobool(os.getenv("DEVELOPMENT_MODE"))  # Режим разработки
 
-    SERVER_URL = "https://white-coin.ru"  # url проекта
+    SERVER_URL = "https://petacoin.ru"  # url проекта
     ON_SERVER = strtobool(os.getenv("ON_SERVER"))  # Показывает что запущен на сервере
 
     PROJECT_ROOT = Path.cwd()  # Расположение проекта
@@ -212,7 +212,7 @@ class TelegramBotSettings:
 class FastApiSettings:
     """Настройки fast api"""
 
-    ROOT_PREFIX="/dev_white_coin" if Config.DEVELOPMENT_MODE else "/white_coin"
+    ROOT_PREFIX="" if Config.DEVELOPMENT_MODE else ""  # Убран префикс для работы с api.petacoin.ru
     TITLE = TelegramBotSettings.NAME  # Название api
     VERSION = "0.2.0"  # Версия api
     DESCRIPTION = f"API для работы с {TelegramBotSettings.NAME}"  # Описание api

@@ -7,7 +7,7 @@ API White Coin позволяет создавать маркеты (мерча�
 ## Базовый URL
 
 ```
-https://white-coin.ru/api/v1
+https://api.petacoin.ru/api/v1
 ```
 
 ## Получение API ключа
@@ -39,7 +39,7 @@ Authorization: Bearer YOUR_ACCESS_TOKEN
 
 **Пример запроса:**
 ```bash
-curl -X POST "https://white-coin.ru/api/v1/auth" \
+curl -X POST "https://api.petacoin.ru/api/v1/auth" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "username=123456789&password=YOUR_ACCESS_TOKEN"
 ```
@@ -64,7 +64,7 @@ curl -X POST "https://white-coin.ru/api/v1/auth" \
 
 **Пример запроса:**
 ```bash
-curl -X GET "https://white-coin.ru/api/v1/balance" \
+curl -X GET "https://api.petacoin.ru/api/v1/balance" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
 ```
 
@@ -96,7 +96,7 @@ curl -X GET "https://white-coin.ru/api/v1/balance" \
 
 **Пример запроса:**
 ```bash
-curl -X GET "https://white-coin.ru/api/v1/transactions?type=in&offset=0&limit=20" \
+curl -X GET "https://api.petacoin.ru/api/v1/transactions?type=in&offset=0&limit=20" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
 ```
 
@@ -149,7 +149,7 @@ curl -X GET "https://white-coin.ru/api/v1/transactions?type=in&offset=0&limit=20
 
 **Пример запроса:**
 ```bash
-curl -X POST "https://white-coin.ru/api/v1/send_coins" \
+curl -X POST "https://api.petacoin.ru/api/v1/send_coins" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -202,7 +202,7 @@ curl -X POST "https://white-coin.ru/api/v1/send_coins" \
 
 **Пример запроса:**
 ```bash
-curl -X POST "https://white-coin.ru/api/v1/callback" \
+curl -X POST "https://api.petacoin.ru/api/v1/callback" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -229,7 +229,7 @@ curl -X POST "https://white-coin.ru/api/v1/callback" \
 
 **Пример запроса:**
 ```bash
-curl -X DELETE "https://white-coin.ru/api/v1/callback" \
+curl -X DELETE "https://api.petacoin.ru/api/v1/callback" \
   -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
 ```
 
@@ -289,7 +289,7 @@ curl -X DELETE "https://white-coin.ru/api/v1/callback" \
 ```python
 import requests
 
-API_BASE_URL = "https://white-coin.ru/api/v1"
+API_BASE_URL = "https://api.petacoin.ru/api/v1"
 ACCESS_TOKEN = "YOUR_ACCESS_TOKEN"
 
 headers = {
@@ -330,7 +330,7 @@ for tx in transactions:
 ```javascript
 const axios = require('axios');
 
-const API_BASE_URL = 'https://white-coin.ru/api/v1';
+const API_BASE_URL = 'https://api.petacoin.ru/api/v1';
 const ACCESS_TOKEN = 'YOUR_ACCESS_TOKEN';
 
 const api = axios.create({
