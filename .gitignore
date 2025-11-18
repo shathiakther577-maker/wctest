@@ -6,3 +6,5 @@
 **/.vscode
 **/.pytest_code
 **/test.py
+*.log
+bot.log

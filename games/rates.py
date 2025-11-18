@@ -120,11 +120,25 @@ class RatesService:
     ) -> int:
         """Возвращает сумму сколько начислено владельцу чата за принятую ставку"""
 
+        # Проверяем, что чат имеет тип и владельца для начисления прибыли
+        if chat_data.type is None or chat_data.owner_id is None:
+            print(f"[RATES] Chat {chat_data.chat_id}: нет типа ({chat_data.type}) или владельца ({chat_data.owner_id}), прибыль не начисляется", flush=True)
+            return 0
+        
+        # Проверяем, что тип чата есть в INCOME_CHAT_TYPE
+        if chat_data.type not in INCOME_CHAT_TYPE:
+            print(f"[RATES] Chat {chat_data.chat_id}: тип {chat_data.type} не найден в INCOME_CHAT_TYPE, прибыль не начисляется", flush=True)
+            return 0
+        
         income = int(INCOME_CHAT_TYPE[chat_data.type] / 100 * rate_amount)
         income = income * (user_data.status != UserStatus.ADMIN)
 
-        if income > 0:
+        if income > 0 and chat_data.owner_id:
+            print(f"[RATES] Chat {chat_data.chat_id}: начисляем прибыль владельцу {chat_data.owner_id}: {income} WC (тип={chat_data.type}, процент={INCOME_CHAT_TYPE[chat_data.type]}%, ставка={rate_amount})", flush=True)
             give_coins(chat_data.owner_id, income, psql_cursor)
+        else:
+            if income > 0:
+                print(f"[RATES] Chat {chat_data.chat_id}: прибыль {income} WC не начислена (owner_id={chat_data.owner_id}, user_status={user_data.status})", flush=True)
 
         return income
 
@@ -154,14 +168,125 @@ class RatesService:
         game_mode = chat_data.game_mode
         current_game_id = chat_data.game_id
 
-        game_data = get_game_data(current_game_id, psql_cursor)
+        # Сначала проверяем указанный game_id (из клавиатуры/сообщения)
+        game_data = get_game_data(game_id, psql_cursor) if game_id else None
+        
+        # Если указанный game_id не найден или неактивен, ищем активную игру
+        if game_data is None or not game_data.is_active:
+            print(f"[RATES] Game {game_id}: указанная игра не найдена или неактивна (game_data={game_data}, is_active={game_data.is_active if game_data else None}), ищем активную игру", flush=True)
+            
+            # Сначала проверяем current_game_id из чата (если он отличается от указанного)
+            if current_game_id and current_game_id != game_id:
+                print(f"[RATES] Game {game_id}: проверяем current_game_id={current_game_id}", flush=True)
+                current_game_data = get_game_data(current_game_id, psql_cursor)
+                if current_game_data and current_game_data.is_active:
+                    print(f"[RATES] Game {game_id}: найдена активная игра current_game_id={current_game_id}, используем её", flush=True)
+                    game_data = current_game_data
+                    game_id = current_game_id  # Обновляем game_id на активную игру
+                else:
+                    print(f"[RATES] Game {game_id}: current_game_id={current_game_id} тоже неактивен", flush=True)
+            
+            # Если активная игра еще не найдена, ищем любую активную игру для этого чата
+            if not game_data or not game_data.is_active:
+                print(f"[RATES] Game {game_id}: ищем активную игру для чата {chat_id}", flush=True)
+                psql_cursor.execute("""
+                    SELECT game_id FROM games 
+                    WHERE chat_id = %(chat_id)s AND is_active = TRUE 
+                    ORDER BY game_id DESC 
+                    LIMIT 1
+                """, {"chat_id": chat_id})
+                active_game_result = psql_cursor.fetchone()
+                if active_game_result:
+                    active_game_id = active_game_result["game_id"]
+                    print(f"[RATES] Game {game_id}: найдена активная игра {active_game_id} для чата, используем её", flush=True)
+                    game_data = get_game_data(active_game_id, psql_cursor)
+                    if game_data and game_data.is_active:
+                        game_id = active_game_id  # Обновляем game_id на активную игру
+                        # Обновляем game_id в чате
+                        psql_cursor.execute("""
+                            UPDATE chats SET game_id = %(game_id)s WHERE chat_id = %(chat_id)s
+                        """, {"game_id": active_game_id, "chat_id": chat_id})
+                        psql_connection.commit()
+                        print(f"[RATES] Chat {chat_id}: обновлен game_id в чате с {current_game_id} до {active_game_id}", flush=True)
+                    else:
+                        print(f"[RATES] Game {active_game_id}: найденная игра тоже неактивна, создаем новую", flush=True)
+                        # Продолжаем создавать новую игру (логика ниже)
+                
+                # Если активная игра не найдена (active_game_result is None) или найденная игра неактивна
+                print(f"[RATES DEBUG] Проверка перед созданием игры: game_data={game_data is not None}, is_active={game_data.is_active if game_data else None}, active_game_result={active_game_result is not None}", flush=True)
+                if not game_data or not game_data.is_active:
+                    # Активная игра не найдена - проверяем, нужно ли создать новую
+                    print(f"[RATES] Game {game_id}: активная игра не найдена для чата {chat_id}, проверяем возможность создания новой", flush=True)
+                    
+                    # Проверяем, что чат активен и есть режим игры
+                    if chat_data.is_activated and chat_data.game_mode:
+                        try:
+                            # Создаем новую игру для этого чата
+                            from games.base import BaseGameModel
+                            from databases.redis import get_redis_cursor
+                            game_model = BaseGameModel.GAMES_MODEL[chat_data.game_mode]
+                            print(f"[RATES] Chat {chat_id}: создаем новую игру {chat_data.game_mode.value}", flush=True)
+                            game_model.create_game(chat_id, psql_cursor)
+                            psql_connection.commit()
+                            
+                            # Получаем новую игру
+                            psql_cursor.execute("""
+                                SELECT game_id FROM games 
+                                WHERE chat_id = %(chat_id)s 
+                                ORDER BY game_id DESC 
+                                LIMIT 1
+                            """, {"chat_id": chat_id})
+                            new_game_result = psql_cursor.fetchone()
+                            if new_game_result:
+                                new_game_id = new_game_result["game_id"]
+                                # Обновляем game_id в чате
+                                psql_cursor.execute("""
+                                    UPDATE chats SET game_id = %(game_id)s WHERE chat_id = %(chat_id)s
+                                """, {"game_id": new_game_id, "chat_id": chat_id})
+                                psql_connection.commit()
+                                
+                                # КРИТИЧНО: Запускаем игру через init_game, чтобы установить end_datetime и запустить таймер
+                                print(f"[RATES] Chat {chat_id}: запускаем init_game для новой игры {new_game_id}", flush=True)
+                                try:
+                                    redis_cursor = get_redis_cursor()
+                                    game_model.init_game(new_game_id, psql_cursor, redis_cursor)
+                                    print(f"[RATES] Chat {chat_id}: init_game успешно запущен для игры {new_game_id}", flush=True)
+                                except Exception as e:
+                                    print(f"[RATES ERROR] Chat {chat_id}: ошибка при запуске init_game для игры {new_game_id}: {e}", flush=True)
+                                    import traceback
+                                    traceback.print_exc()
+                                
+                                # Получаем данные новой игры
+                                game_data = get_game_data(new_game_id, psql_cursor)
+                                if game_data and game_data.is_active:
+                                    game_id = new_game_id
+                                    print(f"[RATES] Chat {chat_id}: создана и активирована новая игра {new_game_id}", flush=True)
+                                else:
+                                    print(f"[RATES] Chat {chat_id}: новая игра {new_game_id} не активирована (is_active={game_data.is_active if game_data else None})", flush=True)
+                                    return f"{user_name} данные устарели, ставка отклонена", False, None
+                            else:
+                                print(f"[RATES] Chat {chat_id}: не удалось получить новую игру после создания", flush=True)
+                                return f"{user_name} данные устарели, ставка отклонена", False, None
+                        except Exception as e:
+                            print(f"[RATES ERROR] Ошибка при создании новой игры для чата {chat_id}: {e}", flush=True)
+                            import traceback
+                            traceback.print_exc()
+                            return f"{user_name} данные устарели, ставка отклонена", False, None
+                    else:
+                        print(f"[RATES] Chat {chat_id}: чат неактивен (is_activated={chat_data.is_activated}) или нет режима игры (game_mode={chat_data.game_mode})", flush=True)
+                        return f"{user_name} данные устарели, ставка отклонена", False, None
+        
+        # Проверяем, что game_data активна (финальная проверка)
+        if not game_data or not game_data.is_active:
+            print(f"[RATES] Game {game_id}: финальная проверка - игра не активна (game_data={game_data}, is_active={game_data.is_active if game_data else None})", flush=True)
+            return f"{user_name} данные устарели, ставка отклонена", False, None
+        
         game_result = game_model.format_game_result(game_data.game_result)
         game_all_rates = game_model.get_all_rates_type()
 
-        if (
-            current_game_id != game_id or
-            rate_type not in game_all_rates
-        ):
+        # Проверяем, что rate_type валиден
+        if rate_type not in game_all_rates:
+            print(f"[RATES] Game {game_id}: неверный rate_type={rate_type}, доступные: {game_all_rates}", flush=True)
             return f"{user_name} данные устарели, ставка отклонена", False, None
 
         rate_limit = cls.get_rate_limit(rate_type, game_model, game_result)
@@ -207,8 +332,57 @@ class RatesService:
         if amount + old_rate_amount > rate_limit:
             return f"{user_name}, максимальный размер ставки {rate_type_ru} -- {format_number(rate_limit)}", False, None
 
-        if game_data.time_left is not None and game_data.time_left < 3:
-            return f"{user_name}, до конца раунда осталось менее 3 секунд, ставки не принимаются", False, None
+        # КРИТИЧНО: ВСЕГДА получаем свежее значение time_remaining из БД в момент проверки ставки
+        # Это критично, так как time_left в game_data может быть устаревшим на несколько секунд
+        # Используем прямой запрос к БД для получения актуального времени
+        time_remaining_for_bet = None
+        psql_cursor.execute("""
+            SELECT 
+                end_datetime,
+                GREATEST(EXTRACT(EPOCH FROM (end_datetime - NOW())), 0) as time_remaining
+            FROM games
+            WHERE game_id = %(game_id)s AND is_active = TRUE
+        """, {"game_id": game_id})
+        time_result = psql_cursor.fetchone()
+        
+        if time_result:
+            if time_result["end_datetime"] is not None:
+                # Если end_datetime установлен, используем вычисленное время
+                time_remaining_for_bet = float(time_result["time_remaining"]) if time_result["time_remaining"] is not None else None
+                print(f"[RATES] Game {game_id}: свежее time_remaining из БД = {time_remaining_for_bet:.2f}s (end_datetime={time_result['end_datetime']})", flush=True)
+            else:
+                # Если end_datetime не установлен, значит игра еще не запущена
+                # В этом случае получаем game_timer из чата (время которое будет установлено при запуске игры)
+                # И используем его как оставшееся время - ставки должны приниматься
+                psql_cursor.execute("""
+                    SELECT game_timer FROM chats WHERE chat_id = %(chat_id)s
+                """, {"chat_id": chat_id})
+                chat_result = psql_cursor.fetchone()
+                if chat_result and chat_result["game_timer"] is not None:
+                    time_remaining_for_bet = float(chat_result["game_timer"])
+                    print(f"[RATES] Game {game_id}: end_datetime не установлен (игра еще не запущена), используем game_timer = {time_remaining_for_bet:.2f}s", flush=True)
+                else:
+                    # Если даже game_timer не найден, используем значение из game_data (fallback)
+                    if game_data.time_left is not None and game_data.time_left > 0:
+                        time_remaining_for_bet = float(game_data.time_left)
+                        print(f"[RATES] Game {game_id}: WARNING - используем game_data.time_left = {time_remaining_for_bet:.2f}s (fallback)", flush=True)
+                    else:
+                        # Последний fallback - разрешаем ставку если нет данных о времени
+                        print(f"[RATES] Game {game_id}: WARNING - нет данных о времени, разрешаем ставку (fallback)", flush=True)
+                        time_remaining_for_bet = 999.0  # Большое значение, чтобы разрешить ставку
+        else:
+            # Игра не найдена или не активна
+            print(f"[RATES] Game {game_id}: ERROR - игра не найдена или не активна в БД", flush=True)
+            return f"{user_name} данные устарели, ставка отклонена", False, None
+        
+        # Проверяем время для принятия ставок - нужно минимум 3 секунды
+        if time_remaining_for_bet is not None:
+            # Используем строгое сравнение: если меньше 3 секунд (не равно), отклоняем
+            if time_remaining_for_bet < 3.0:
+                print(f"[RATES] Game {game_id}: ставка отклонена - осталось {time_remaining_for_bet:.2f}s < 3s", flush=True)
+                return f"{user_name}, до конца раунда осталось менее 3 секунд, ставки не принимаются", False, None
+            else:
+                print(f"[RATES] Game {game_id}: ставка разрешена - осталось {time_remaining_for_bet:.2f}s >= 3s", flush=True)
 
         owner_income = cls._calculate_profit_chat_owner(user_data, chat_data, amount, psql_cursor)
         rate_data = RatesSchema(
@@ -218,7 +392,11 @@ class RatesService:
         )
         _rate_data: dict = rate_data.dict()
 
-        psql_connection.autocommit = False
+        # КРИТИЧНО: Не меняем autocommit если уже в транзакции
+        # Проверяем, не находимся ли мы уже в транзакции
+        was_autocommit = psql_connection.autocommit
+        if was_autocommit:
+            psql_connection.autocommit = False
 
         try:
             if old_rate_amount == 0:
@@ -242,17 +420,26 @@ class RatesService:
                 """, _rate_data)
 
             if not from_auto_game:
+                total_amount = rate_data.amount * number_games
+                
+                # Проверяем баланс перед списанием
+                if user_coins < total_amount:
+                    raise ValueError(f"Insufficient balance: {user_coins} < {total_amount}")
 
                 psql_cursor.execute("""
                     UPDATE users
                     SET coins = coins - %(amount)s,
                         rates_count = rates_count + %(number_games)s
-                    WHERE user_id = %(user_id)s
+                    WHERE user_id = %(user_id)s AND coins >= %(amount)s
                 """, {
-                    "amount": rate_data.amount * number_games,
+                    "amount": total_amount,
                     "number_games": number_games,
                     "user_id": user_id
                 })
+                
+                # Проверяем что обновление прошло успешно
+                if psql_cursor.rowcount == 0:
+                    raise ValueError(f"Failed to deduct coins: insufficient balance or user not found")
 
                 psql_cursor.execute("""
                     SELECT coins
@@ -262,8 +449,13 @@ class RatesService:
                     "user_id": user_id
                 })
 
-                if (psql_cursor.fetchone())["coins"] < 0:
-                    raise Exception()
+                result = psql_cursor.fetchone()
+                if result is None:
+                    raise ValueError(f"User {user_id} not found after update")
+                
+                new_balance = result["coins"]
+                if new_balance < 0:
+                    raise ValueError(f"Balance became negative after bet: {new_balance}")
 
                 psql_cursor.execute("""
                     UPDATE user_in_chat
@@ -285,7 +477,9 @@ class RatesService:
             return f"{user_name}, вы не можете поставить ставку, так как на вашем балансе нет коинов", False, None
 
         finally:
-            psql_connection.autocommit = True
+            # Восстанавливаем autocommit только если мы его меняли
+            if was_autocommit:
+                psql_connection.autocommit = True
 
         format_amount = format_number(amount)
         winning_amount = int(amount * game_model.get_coefficient(
@@ -301,7 +495,7 @@ class RatesService:
         if amount >= Config.NOTIFICATION_RATE or winning_amount >= Config.NOTIFICATION_WIN:
             admin_message = f"""
                 {f"📍 Авто игры 📍 осталось {format_number(number_auto_games)}" if from_auto_game else ""}
-                {user_name} поставил {format_amount} BC {rate_type_ru}
+                {user_name} поставил {format_amount} WC {rate_type_ru}
                 Выигрыш: {format_number(winning_amount)}
                 Исход: {game_model.get_result_message(game_result, short=True)}
                 Баланс: {format_number(int(user_coins - amount))}
@@ -309,7 +503,7 @@ class RatesService:
                 Номер чата: {int(chat_id - 2E9)} ({game_id})
             """
 
-        return f"{user_name}, успешная ставка {format_amount} BC {rate_type_ru}", True, admin_message
+        return f"{user_name}, успешная ставка {format_amount} WC {rate_type_ru}", True, admin_message
 
 
     @classmethod
@@ -403,11 +597,30 @@ class RatesService:
     ) -> None:
         """Запускает игру если она до этого была не запущена"""
 
-        if (
-            get_game_data(game_id, psql_cursor).time_left is None and
-            game_id not in Temp.GAMES
-        ):
-            game_model.init_game(game_id, psql_cursor, redis_cursor)
+        try:
+            game_data = get_game_data(game_id, psql_cursor)
+            if game_data is None:
+                print(f"[GAME ERROR] Game {game_id} not found in _run_game", flush=True)
+                return
+            
+            time_left = game_data.time_left
+            is_in_temp = game_id in Temp.GAMES
+            end_datetime = game_data.end_datetime
+            
+            print(f"[GAME] _run_game: game_id={game_id}, time_left={time_left}, end_datetime={end_datetime}, in_temp={is_in_temp}", flush=True)
+            
+            # КРИТИЧНО: Проверяем end_datetime, а не только time_left
+            # Если end_datetime не установлен, нужно вызвать init_game
+            if (time_left is None or end_datetime is None) and not is_in_temp:
+                print(f"[GAME] Запуск init_game для игры {game_id} (time_left={time_left}, end_datetime={end_datetime})", flush=True)
+                game_model.init_game(game_id, psql_cursor, redis_cursor)
+                print(f"[GAME] init_game завершен для игры {game_id}", flush=True)
+            else:
+                print(f"[GAME] Игра {game_id} уже запущена (time_left={time_left}, end_datetime={end_datetime}, in_temp={is_in_temp})", flush=True)
+        except Exception as e:
+            print(f"[GAME ERROR] Ошибка в _run_game для игры {game_id}: {e}", flush=True)
+            import traceback
+            traceback.print_exc()
 
 
     @classmethod

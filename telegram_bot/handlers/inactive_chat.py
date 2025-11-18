@@ -4,6 +4,19 @@ from psycopg2.extras import DictCursor
 from settings import NotifyChats
 
 from games.base import BaseGameModel
+
+# Импортируем все игры, чтобы они добавились в GAMES_MODEL
+from games.cups import CupsGameModel
+from games.dice import DiceGameModel
+from games.wheel import WheelGameModel
+from games.double import DoubleGameModel
+from games.aviator import AviatorGameModel
+from games.mega_dice import MegaDiceGameModel
+from games.black_time import BlackTimeGameModel
+from games.lucky_coins import LuckyCoinsGameModel
+from games.under_7_over import Under7OverGameModel
+from games.dream_catcher import DreamCatcherGameModel
+
 from schemas.chats import ChatSchema, ChatType, CHAT_TYPES_NAME, CHAT_TYPE_COST
 from schemas.users import UserSchema, UserStatus
 from schemas.games import Games, ALL_GAMES_VALUES
@@ -59,7 +72,7 @@ async def handler_inactive_chat(
             ChatsService.update_owner_id(chat_id, owner_id, psql_cursor)
 
     if (
-        message in ["start", "начать", "help", "выбор"] or
+        message in ["start", "/start", "начать", "help", "выбор"] or
 
         payload is not None and
         payload.get("event") == "update_select_game" or
@@ -109,9 +122,14 @@ async def handler_inactive_chat(
                 take_coins(user_id, cost, psql_cursor)
                 IncomesService.records_additional_incomes(cost, redis_cursor)
 
-            game_model = BaseGameModel.GAMES_MODEL[chat_data.game_mode]
-            game_result = game_model.create_game(chat_id, psql_cursor)
-            keyboard = game_model.get_game_keyboard(game_result)
+            # Проверяем, что игра существует в GAMES_MODEL
+            if chat_data.game_mode not in BaseGameModel.GAMES_MODEL:
+                response = f"❌ Игра {chat_data.game_mode.value} не поддерживается"
+                keyboard = get_keyboard_select_game_mode()
+            else:
+                game_model = BaseGameModel.GAMES_MODEL[chat_data.game_mode]
+                game_result = game_model.create_game(chat_id, psql_cursor)
+                keyboard = game_model.get_game_keyboard(game_result)
 
             await NotificationsService.send_notification(
                 chat=NotifyChats.MAIN,
@@ -131,5 +149,12 @@ async def handler_inactive_chat(
         response = "✅"
         keyboard = empty_keyboard
 
-    await send_message(chat_id, response, keyboard)
+    # В оригинале VK всегда отправляется сообщение, даже если response is None
+    # (тогда отправляется пустое сообщение с клавиатурой)
+    # В Telegram отправляем только если есть response
+    if response is not None:
+        await send_message(chat_id, response, keyboard)
+    else:
+        # Логируем, если сообщение не обработано
+        print(f"Unhandled message in inactive_chat: chat_id={chat_id}, user_id={user_id}, message={message}", flush=True)
 

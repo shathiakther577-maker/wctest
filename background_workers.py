@@ -28,12 +28,14 @@ from schemas.bot_statistics import StatisticsSchema
 from services.incomes import IncomesService
 from services.promocode import PromoCodeService
 from services.bonus_repost import BonusRepostService
+from services.bonus_subscription import BonusSubscriptionService
 from services.notification import NotificationsService, NotifyChats
 from services.reset_user_data import ResetUserServices
 
 from modules.additional import format_number, get_word_case
-from modules.databases.users import get_user_data, update_users_last_activity
-from modules.telegram.bot import send_message, send_keyboard
+from modules.databases.users import get_user_data, update_users_last_activity, give_coins
+from modules.telegram.bot import send_message, send_keyboard, is_user_subscribed
+from settings import TelegramBotSettings
 
 from vk_bot.template_messages import REPEAT_CHAT_SUBSCRIPTION
 from vk_bot.keyboards.other import empty_keyboard, repeat_chat_subscription_keyboard, \
@@ -342,6 +344,202 @@ class BackgroundWorkers:
                 redis_cursor.close()
 
 
+    @staticmethod
+    async def distribute_subscription_bonuses() -> None:
+        """Проверяет подписки и выдает бонусы за подписку"""
+
+        while True:
+            try:
+                psql_connect, psql_cursor = get_postgresql_connection()
+
+                # Получаем активные бонусы
+                active_bonuses = BonusSubscriptionService.get_active_bonuses(psql_cursor)
+
+                if active_bonuses:
+                    # Получаем всех пользователей из базы данных
+                    psql_cursor.execute("SELECT user_id FROM users WHERE user_id > 0")
+                    user_ids = [row["user_id"] for row in psql_cursor.fetchall()]
+
+                    channel_id = TelegramBotSettings.SUBSCRIPTION_CHANNEL_ID
+
+                    for bonus in active_bonuses:
+                        for user_id in user_ids:
+                            try:
+                                # Проверяем, не получал ли пользователь уже этот бонус
+                                if BonusSubscriptionService.user_received_bonus(user_id, bonus.id, psql_cursor):
+                                    continue
+
+                                # Проверяем подписку на канал
+                                if await is_user_subscribed(user_id, channel_id):
+                                    # Выдаем бонус
+                                    give_coins(user_id, bonus.reward, psql_cursor)
+                                    BonusSubscriptionService.mark_bonus_received(
+                                        user_id, bonus.id, bonus.reward, psql_cursor
+                                    )
+
+                                    # Отправляем сообщение пользователю
+                                    message = f"Получен бонус за подписку в размере {format_number(bonus.reward)} White Coin"
+                                    await send_message(user_id, message)
+
+                                    # Небольшая задержка, чтобы не перегружать API
+                                    await asyncio.sleep(0.05)
+
+                            except Exception as e:
+                                # Пропускаем ошибки для отдельных пользователей
+                                print(f"Error processing user {user_id} for bonus {bonus.id}: {e}")
+                                continue
+
+                psql_cursor.close()
+                psql_connect.close()
+                # Проверяем каждые 5 минут
+                await asyncio.sleep(300)
+
+            except Exception as e:
+                print(f"Error in distribute_subscription_bonuses: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(60)
+
+    @staticmethod
+    async def check_and_finish_games() -> None:
+        """Проверяет и завершает зависшие игры"""
+        from games.base import BaseGameModel
+        from schemas.games import Games
+        
+        # ВАЖНО: Ждем 30 секунд после запуска, чтобы дать боту время запуститься и начать обрабатывать сообщения
+        await asyncio.sleep(30)
+        
+        while True:
+            try:
+                psql_connect, psql_cursor = get_postgresql_connection()
+                
+                # Находим игры которые должны были завершиться
+                # КРИТИЧНО: Ищем игры со ставками, у которых время вышло
+                # Приоритет активным играм со ставками
+                # ИСКЛЮЧАЕМ игры которые уже обработаны (is_active=FALSE и income установлен, даже если income=0)
+                psql_cursor.execute("""
+                    SELECT g.game_id, g.chat_id, g.game_mode,
+                           CASE 
+                               WHEN g.end_datetime IS NULL THEN NULL
+                               ELSE EXTRACT(EPOCH FROM (NOW() - g.end_datetime))
+                           END as seconds_past,
+                           g.is_active, g.income,
+                           COUNT(r.game_id) as rates_count
+                    FROM games g
+                    LEFT JOIN rates r ON r.game_id = g.game_id
+                    WHERE (
+                        (g.is_active = TRUE AND 
+                         g.end_datetime IS NOT NULL AND
+                         g.end_datetime <= NOW() AND
+                         (g.income IS NULL OR g.income <= 0))
+                        OR
+                        (g.is_active = TRUE AND 
+                         g.end_datetime IS NULL AND
+                         (g.income IS NULL OR g.income <= 0))
+                    )
+                    GROUP BY g.game_id, g.chat_id, g.game_mode, g.is_active, g.income, g.end_datetime
+                    HAVING COUNT(r.game_id) > 0
+                    ORDER BY 
+                        CASE WHEN g.is_active = TRUE THEN 0 ELSE 1 END,
+                        CASE WHEN g.end_datetime IS NULL THEN NOW() ELSE g.end_datetime END ASC
+                    LIMIT 1
+                """)
+                stuck_games = psql_cursor.fetchall()
+                
+                if stuck_games:
+                    print(f"[WORKER] Найдено {len(stuck_games)} зависших игр", flush=True)
+                
+                for game in stuck_games:
+                    try:
+                        game_id = game["game_id"]
+                        game_mode_str = game["game_mode"]
+                        seconds_past = game["seconds_past"]
+                        
+                        # Проверяем что игра не обрабатывается
+                        with BaseGameModel._processing_games_lock:
+                            if game_id in BaseGameModel._processing_games:
+                                print(f"[WORKER] Игра {game_id} уже обрабатывается, пропускаем", flush=True)
+                                continue
+                        
+                        # Проверяем что игра существует в GAMES_MODEL
+                        try:
+                            game_mode = Games(game_mode_str)
+                        except (KeyError, ValueError) as e:
+                            print(f"[WORKER ERROR] Игра {game_id}: режим игры {game_mode_str} не валиден: {e}", flush=True)
+                            # Помечаем игру как неактивную если режим игры не поддерживается
+                            psql_cursor.execute("""
+                                UPDATE games SET is_active = FALSE
+                                WHERE game_id = %(game_id)s
+                            """, {"game_id": game_id})
+                            psql_connect.commit()
+                            continue
+                        
+                        if game_mode not in BaseGameModel.GAMES_MODEL:
+                            print(f"[WORKER ERROR] Игра {game_mode_str} не найдена в GAMES_MODEL для игры {game_id}", flush=True)
+                            # Помечаем игру как неактивную если режим игры не поддерживается
+                            psql_cursor.execute("""
+                                UPDATE games SET is_active = FALSE
+                                WHERE game_id = %(game_id)s
+                            """, {"game_id": game_id})
+                            psql_connect.commit()
+                            continue
+                        
+                        game_model = BaseGameModel.GAMES_MODEL[game_mode]
+                        is_active = game.get("is_active", True)
+                        income = game.get("income")
+                        
+                        if is_active:
+                            seconds_str = f"{seconds_past:.1f}" if seconds_past is not None else "N/A (end_datetime IS NULL)"
+                            print(f"[WORKER] Завершаем зависшую игру {game_id} (прошло {seconds_str} сек после end_datetime)", flush=True)
+                        else:
+                            seconds_str = f"{seconds_past:.1f}" if seconds_past is not None else "N/A (end_datetime IS NULL)"
+                            print(f"[WORKER] Обрабатываем необработанную игру {game_id} (is_active={is_active}, income={income}, прошло {seconds_str} сек после end_datetime)", flush=True)
+                        
+                        # Добавляем игру в список обрабатываемых
+                        with BaseGameModel._processing_games_lock:
+                            if game_id in BaseGameModel._processing_games:
+                                print(f"[WORKER] Игра {game_id} уже обрабатывается, пропускаем", flush=True)
+                                continue
+                            BaseGameModel._processing_games.add(game_id)
+                        
+                        try:
+                            # Завершаем игру с time_left=0 (немедленно)
+                            await game_model.submit_results(game_id, 0)
+                            # Задержка после обработки каждой игры, чтобы дать event loop обработать сообщения
+                            await asyncio.sleep(0.5)
+                        finally:
+                            # Удаляем из списка обрабатываемых
+                            with BaseGameModel._processing_games_lock:
+                                BaseGameModel._processing_games.discard(game_id)
+                            
+                    except Exception as e:
+                        print(f"[WORKER ERROR] Ошибка при обработке игры {game_id}: {e}", flush=True)
+                        import traceback
+                        traceback.print_exc()
+                        
+                        # Если ошибка критическая, помечаем игру как неактивную
+                        if "not found" in str(e).lower() or "не найдена" in str(e).lower():
+                            try:
+                                psql_cursor.execute("""
+                                    UPDATE games SET is_active = FALSE
+                                    WHERE game_id = %(game_id)s
+                                """, {"game_id": game_id})
+                                psql_connect.commit()
+                            except:
+                                pass
+                
+                psql_cursor.close()
+                psql_connect.close()
+                
+                # Проверяем каждые 30 секунд, чтобы не блокировать обработку сообщений
+                # Это дает event loop достаточно времени обработать сообщения между проверками
+                await asyncio.sleep(30)
+                
+            except Exception as e:
+                print(f"[WORKER ERROR] Ошибка в check_and_finish_games: {e}", flush=True)
+                import traceback
+                traceback.print_exc()
+                await asyncio.sleep(10)
+
     @classmethod
     async def run_workers(cls) -> None:
         """Запускает задачи"""
@@ -350,9 +548,49 @@ class BackgroundWorkers:
             cls.every_day,
             cls.reser_user_data,
             cls.reset_subscribe_chats,
+            cls.distribute_subscription_bonuses,
+            cls.check_and_finish_games,  # Проверка зависших игр с улучшенными настройками
             BonusRepostService.publish_post_end_bonus,
             PromoCodeService.run_collector_expired_promocodes
         ]
 
+        # Используем asyncio.create_task для запуска в том же event loop
+        # Создаем tasks и сохраняем ссылки, чтобы они не были отменены при сборке мусора
+        # НЕ используем gather() - это блокирует event loop и мешает обработке сообщений
+        # Просто создаем задачи и позволяем им работать независимо в фоне
+        tasks = []
         for worker in workers:
-            threading.Thread(target=asyncio.run, args=[worker()], daemon=True).start()
+            task = asyncio.create_task(worker())
+            tasks.append(task)
+            print(f"[WORKER] Started worker task: {worker.__name__}", flush=True)
+        
+        # Ждем бесконечно, но НЕ блокируем event loop
+        # Каждый worker имеет свой бесконечный цикл и обрабатывает ошибки внутри
+        # Используем простой цикл с await asyncio.sleep для проверки статуса tasks
+        try:
+            while True:
+                await asyncio.sleep(5)  # Проверяем каждые 5 секунд - это дает event loop время обработать сообщения
+                # Проверяем, что все tasks еще работают
+                for i, task in enumerate(tasks):
+                    if task.done():
+                        worker_name = workers[i].__name__ if i < len(workers) else "unknown"
+                        print(f"[WORKER WARNING] Worker {worker_name} completed! Restarting...", flush=True)
+                        try:
+                            # Получаем исключение если оно было
+                            exception = task.exception()
+                            if exception:
+                                print(f"[WORKER ERROR] Worker {worker_name} failed: {exception}", flush=True)
+                                import traceback
+                                traceback.print_exc()
+                        except Exception:
+                            pass
+                        # Перезапускаем worker
+                        tasks[i] = asyncio.create_task(workers[i]())
+                        print(f"[WORKER] Restarted worker task: {worker_name}", flush=True)
+        except asyncio.CancelledError:
+            print("[WORKER] Workers cancelled", flush=True)
+            # Отменяем все tasks при отмене
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            raise

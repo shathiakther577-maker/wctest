@@ -1,5 +1,19 @@
 from psycopg2.extras import DictCursor
 
+from games.base import BaseGameModel
+
+# Импортируем все игры, чтобы они добавились в GAMES_MODEL
+from games.cups import CupsGameModel
+from games.dice import DiceGameModel
+from games.wheel import WheelGameModel
+from games.double import DoubleGameModel
+from games.aviator import AviatorGameModel
+from games.mega_dice import MegaDiceGameModel
+from games.black_time import BlackTimeGameModel
+from games.lucky_coins import LuckyCoinsGameModel
+from games.under_7_over import Under7OverGameModel
+from games.dream_catcher import DreamCatcherGameModel
+
 from schemas.users import UserSchema
 from schemas.chats import ChatSchema, ChatHelperStatus
 from schemas.games import Games
@@ -23,7 +37,7 @@ def handler_change_chat_name(
     if len(chat_name) > 50:
         return "❌ Имя чата должно содержать не более 50 символов"
 
-    ChatsService.update_name(chat_data.chat_id, chat_name, psql_cursor)
+    ChatsService.update_chat_name(chat_data.chat_id, chat_name, psql_cursor)
     return f"Новое название чата: {chat_name}"
 
 
@@ -32,18 +46,48 @@ def handler_change_game_mode(
         chat_data: ChatSchema,
         game_mode: Games,
         psql_cursor: DictCursor
-) -> tuple[str, None]:
+) -> tuple[str, str]:
     """Обрабатывает смену игрового режима"""
 
-    ChatsService.update_new_game_mode(chat_data.chat_id, game_mode, psql_cursor)
-    return f"✅ Игровой режим изменен на {game_mode.value}", None
+    # Обновляем режим игры в чате
+    ChatsService.update_game_mode(chat_data.chat_id, game_mode, psql_cursor)
+    
+    # Создаем новую игру для нового режима
+    game_model = BaseGameModel.GAMES_MODEL[game_mode]
+    game_model.create_game(chat_data.chat_id, psql_cursor)
+    
+    # Получаем ID новой игры
+    psql_cursor.execute(
+        "SELECT game_id FROM games WHERE chat_id = %s AND game_mode = %s ORDER BY game_id DESC LIMIT 1",
+        [chat_data.chat_id, game_mode.value]
+    )
+    new_game = psql_cursor.fetchone()
+    if new_game:
+        new_game_id = new_game["game_id"]
+        # Обновляем game_id в чате
+        psql_cursor.execute(
+            "UPDATE chats SET game_id = %s WHERE chat_id = %s",
+            [new_game_id, chat_data.chat_id]
+        )
+    
+    # Получаем новую игру и клавиатуру
+    psql_cursor.execute("SELECT * FROM games WHERE game_id = %s", [new_game_id])
+    game_data_dict = psql_cursor.fetchone()
+    import json
+    game_data_dict["game_result"] = json.loads(game_data_dict["game_result"])
+    
+    # Возвращаем новую клавиатуру
+    new_keyboard = game_model.get_game_keyboard(game_data_dict["game_result"])
+    
+    return f"✅ Игровой режим изменен на {game_mode.value}", new_keyboard
 
 
 def handler_change_game_timer(
         user_data: UserSchema,
         chat_data: ChatSchema,
         new_timer: str,
-        psql_cursor: DictCursor
+        psql_cursor: DictCursor,
+        psql_connection
 ) -> str:
     """Обрабатывает смену таймера игры"""
 
@@ -53,6 +97,8 @@ def handler_change_game_timer(
             return "❌ Таймер должен быть от 5 до 300 секунд"
 
         ChatsService.update_game_timer(chat_data.chat_id, timer, psql_cursor)
+        # КРИТИЧНО: Коммитим транзакцию после обновления таймера
+        psql_connection.commit()
         return f"✅ Таймер игры установлен на {timer} секунд"
     except ValueError:
         return "❌ Введите число"
@@ -90,10 +136,17 @@ async def handler_del_helper(
     return f"✅ Помощник удален"
 
 
-def get_user_balance_message(user_data: UserSchema) -> str:
+def get_user_balance_message(user_data: UserSchema, psql_cursor: DictCursor | None = None) -> str:
     """Возвращает сообщение с балансом пользователя"""
-
-    return f"Ваш баланс: {format_number(user_data.coins)} BC"
+    
+    # Если передан psql_cursor, загружаем актуальный баланс из БД
+    if psql_cursor:
+        from modules.databases.users import get_user_data
+        fresh_user_data = get_user_data(user_data.user_id, psql_cursor)
+        if fresh_user_data:
+            user_data = fresh_user_data
+    
+    return f"Ваш баланс: {format_number(user_data.coins)} WC"
 
 
 async def handler_change_chat_owner(

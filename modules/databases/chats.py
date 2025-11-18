@@ -37,7 +37,7 @@ def get_game_data(
 
     psql_cursor.execute("""
         SELECT *,
-               EXTRACT(EPOCH FROM end_datetime - now()) as time_left
+               GREATEST(EXTRACT(EPOCH FROM end_datetime - now()), 0) as time_left
         FROM games
         WHERE game_id = %(game_id)s
         ORDER BY game_id DESC
@@ -45,6 +45,9 @@ def get_game_data(
         "game_id": game_id
     })
     psql_response = psql_cursor.fetchone()
+    if psql_response is None:
+        return None
+    
     psql_response["game_result"] = json.loads(psql_response["game_result"])
     game_data = GameSchema(**psql_response)
 
